@@ -997,6 +997,21 @@ pub(super) const KEYS: &[Key] = &[
         "The OpenCode provider/model meeting notes use when meetings.summaries is opencode; none uses OpenCode's default model",
     ),
     key(
+        "meetings.recipes",
+        Kind::Json,
+        "The note recipes a finished meeting can follow, as a JSON array of {id, name, description, instructions, sections, action_items, decisions, follow_up_email}",
+    ),
+    optional(
+        "meetings.recipe",
+        Kind::Integer { min: 0, max: 4_294_967_295 },
+        "The id of the recipe finished meeting notes follow, from meetings.recipes; none writes the plain two-sentence summary",
+    ),
+    key(
+        "meetings.memory",
+        Kind::Bool,
+        "Include recent meetings' titles and summaries as context when a recipe writes a meeting's notes",
+    ),
+    key(
         "meetings.show_recording_indicator",
         Kind::Bool,
         "Show the floating recording indicator during meetings",

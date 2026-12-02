@@ -33,7 +33,7 @@ const CHARS_PER_TOKEN: usize = 3;
 const FALLBACK_CONTEXT_TOKENS: usize = 4_096;
 /// Prompt size bounds latency more than the context does: about 3,000
 /// tokens of transcript keeps one call near four seconds on an M2 Max.
-const FINAL_EXCERPT_CHARS: usize = 12_000;
+pub(super) const FINAL_EXCERPT_CHARS: usize = 12_000;
 const TITLE_EXCERPT_CHARS: usize = 5_000;
 /// Long turns are split so a monologue can still be sampled.
 const LINE_CHARS: usize = 600;
@@ -94,6 +94,15 @@ pub struct MeetingNotes {
     /// before Hex recorded it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<NotesWriter>,
+    /// The structured note a recipe wrote, after the summary. `None` for
+    /// every meeting written without a recipe, and for one whose recipe
+    /// call failed: the summary still stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<super::recipes::StructuredNotes>,
+    /// The recipe these notes followed, by name, so the exported Markdown
+    /// says what shaped the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
 }
 
 impl MeetingNotes {
@@ -287,7 +296,7 @@ fn has_speech(entries: &[TranscriptEntry]) -> bool {
 const MAX_PROMPT_ATTENDEES: usize = 12;
 
 /// The calendar event's title and attendees, ahead of the transcript.
-fn calendar_preamble(calendar: Option<&super::MeetingCalendar>) -> String {
+pub(super) fn calendar_preamble(calendar: Option<&super::MeetingCalendar>) -> String {
     let Some(calendar) = calendar else {
         return String::new();
     };
@@ -420,6 +429,8 @@ impl MeetingNotes {
             excerpt_chars: summary.excerpt_chars,
             transcript_chars: summary.transcript_chars,
             written_by: summary.notes.written_by,
+            structured: None,
+            recipe: None,
         }
     }
 }
@@ -464,15 +475,50 @@ fn base_title(manifest: &MeetingManifest) -> String {
 
 pub(super) fn render_notes_block(notes: &MeetingNotes) -> String {
     let summary = notes.summary.trim();
-    format!(
-        "{NOTES_START}\n## Summary\n\n{}\n\n_{}_\n{NOTES_END}\n",
+    let mut block = format!(
+        "## Summary\n\n{}\n",
         if summary.is_empty() {
             "_Nothing to summarize._"
         } else {
             summary
-        },
+        }
+    );
+    if let Some(structured) = notes.structured.as_ref() {
+        block.push_str(&render_structured(structured));
+    }
+    format!(
+        "{NOTES_START}\n{block}\n_{}_\n{NOTES_END}\n",
         notes_footer(notes.written_by.as_ref()),
     )
+}
+
+/// The parts a recipe wrote, after the summary and before the writer's
+/// line: only the parts with content, in the recipe's own order.
+fn render_structured(structured: &super::recipes::StructuredNotes) -> String {
+    let mut block = String::new();
+    let bullets = |items: &[String]| {
+        items
+            .iter()
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if !structured.action_items.is_empty() {
+        block.push_str(&format!("\n## Action items\n\n{}\n", bullets(&structured.action_items)));
+    }
+    if !structured.decisions.is_empty() {
+        block.push_str(&format!("\n## Decisions\n\n{}\n", bullets(&structured.decisions)));
+    }
+    for section in &structured.sections {
+        let body = section.body.trim();
+        if !body.is_empty() {
+            block.push_str(&format!("\n## {}\n\n{}\n", section.title, body));
+        }
+    }
+    if let Some(email) = structured.follow_up_email.as_deref() {
+        block.push_str(&format!("\n## Follow-up email\n\n{}\n", email.trim()));
+    }
+    block
 }
 
 /// The line under the summary, naming the writer that actually wrote it.
@@ -911,7 +957,15 @@ fn summarize_claimed(id: &str, claim: InProgress) -> Result<MeetingManifest> {
 
 /// Generates notes for the meeting in `directory`.
 fn summarize_in(directory: &Path, id: &str, claim: InProgress) -> Result<MeetingManifest> {
-    summarize_with(directory, id, claim, generator::generate_notes)
+    summarize_with(
+        directory,
+        id,
+        claim,
+        crate::app_settings::meeting_recipe(),
+        crate::app_settings::meeting_memory(),
+        generator::generate_notes,
+        generator::generate_structured,
+    )
 }
 
 /// [`summarize_in`] with the notes call injected. A transcript with no speech
@@ -921,7 +975,10 @@ fn summarize_with(
     directory: &Path,
     id: &str,
     claim: InProgress,
+    recipe: Option<crate::app_settings::MeetingRecipe>,
+    memory: bool,
     mut generate: impl FnMut(&str, &str, Duration) -> Result<GeneratedNotes, GenerationError>,
+    mut generate_structured: impl FnMut(&str, &str, Duration) -> Result<String, GenerationError>,
 ) -> Result<MeetingManifest> {
     let mut manifest = read_manifest(directory)?;
     if manifest.status != MeetingStatus::Complete {
@@ -976,10 +1033,39 @@ fn summarize_with(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "generated meeting notes"
             );
+            // A recipe's structured note rides along after the summary. Its
+            // failure is the recipe's alone: the summary still stands, and
+            // the meeting's notes say nothing went wrong with them.
+            let (structured, recipe_name) = match recipe.as_ref() {
+                None => (None, None),
+                Some(recipe) => super::recipes::generate_with_writer(
+                    Some(recipe),
+                    memory,
+                    &root()?,
+                    id,
+                    &entries,
+                    Labels::by_track(&manifest.speakers),
+                    manifest.calendar.as_ref(),
+                    &terms,
+                    generator::context_tokens(),
+                    Instant::now() + super::recipes::RECIPE_DEADLINE,
+                    |instructions, prompt, timeout| {
+                        wait_for_dictation(&never);
+                        generate_structured(instructions, prompt, timeout)
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, meeting = id, "could not write the recipe notes");
+                    (None, None)
+                }),
+            };
+            let mut notes = MeetingNotes::from_summary(summary, started.elapsed());
+            notes.structured = structured;
+            notes.recipe = recipe_name;
             publish_notes(
                 directory,
                 claim,
-                MeetingNotes::from_summary(summary, started.elapsed()),
+                notes,
                 crate::app_settings::meeting_descriptive_filenames(),
                 crate::app_settings::meeting_notes_file(),
             )
@@ -1451,15 +1537,156 @@ mod tests {
         fs::write(directory.join("transcript.ndjson"), "").unwrap();
 
         let claim = InProgress::claim(&manifest.id).unwrap();
-        let saved = summarize_with(&directory, &manifest.id, claim, |_, _, _| {
-            unreachable!("a transcript with no speech never asks the writer")
-        })
+        let saved = summarize_with(
+            &directory,
+            &manifest.id,
+            claim,
+            None,
+            false,
+            |_, _, _| {
+                unreachable!("a transcript with no speech never asks the writer")
+            },
+            |_, _, _| {
+                unreachable!("a transcript with no speech never asks the writer")
+            },
+        )
         .unwrap();
         assert!(saved.notes.is_none());
         assert_eq!(saved.notes_error, None);
         let stored = read_manifest(&directory).unwrap();
         assert!(stored.notes.is_none());
         assert_eq!(stored.notes_error, None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_recipe_adds_its_sections_to_the_notes() {
+        let id = format!("notes-recipe-{}-{}", std::process::id(), now_ms());
+        let directory = std::env::temp_dir().join(&id);
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let manifest: MeetingManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": id,
+            "title": "Design sync",
+            "status": "complete",
+            "created_at_ms": 1_760_000_000_000_u64,
+            "ended_at_ms": 1_760_000_060_000_u64,
+            "duration_ms": 60_000,
+            "system": {"file": "system.wav", "samples": 0, "dropped_packets": 0},
+            "microphone": {"file": "microphone.wav", "samples": 0, "dropped_packets": 0},
+            "error": null
+        }))
+        .unwrap();
+        write_manifest(&directory, &manifest).unwrap();
+        fs::write(
+            directory.join("transcript.ndjson"),
+            "{\"source\":\"microphone\",\"start_ms\":0,\"end_ms\":4000,\"text\":\"We ship on \
+             Friday.\"}\n",
+        )
+        .unwrap();
+
+        let claim = InProgress::claim(&id).unwrap();
+        let saved = summarize_with(
+            &directory,
+            &id,
+            claim,
+            Some(crate::app_settings::MeetingRecipe::default()),
+            false,
+            |_, _, _| {
+                Ok(GeneratedNotes {
+                    title: "Design sync".into(),
+                    summary: "The launch date was set.".into(),
+                    written_by: None,
+                })
+            },
+            |instructions, prompt, _timeout| {
+                assert!(instructions.contains("## Action items"));
+                assert!(instructions.contains("## Follow-up email"));
+                assert!(prompt.contains("We ship on Friday."));
+                Ok("## Action items\n- Ship on Friday\n\n## Follow-up email\nSubject: \
+                    Launch\nThanks all — see you Friday."
+                    .into())
+            },
+        )
+        .unwrap();
+
+        let notes = saved.notes.as_ref().unwrap();
+        assert_eq!(notes.recipe.as_deref(), Some("General"));
+        let structured = notes.structured.as_ref().unwrap();
+        assert_eq!(structured.action_items, vec!["Ship on Friday".to_owned()]);
+        assert!(structured.decisions.is_empty());
+        assert!(structured.sections.is_empty());
+        assert!(
+            structured
+                .follow_up_email
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Subject: Launch")
+        );
+        let block = render_notes_block(notes);
+        assert!(block.contains("## Summary"));
+        assert!(block.contains("The launch date was set."));
+        assert!(block.contains("## Action items"));
+        assert!(block.contains("- Ship on Friday"));
+        assert!(block.contains("## Follow-up email"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_recipe_that_fails_leaves_the_summary_standing() {
+        let id = format!("notes-recipe-failed-{}-{}", std::process::id(), now_ms());
+        let directory = std::env::temp_dir().join(&id);
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let manifest: MeetingManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": id,
+            "title": "Design sync",
+            "status": "complete",
+            "created_at_ms": 1_760_000_000_000_u64,
+            "ended_at_ms": 1_760_000_060_000_u64,
+            "duration_ms": 60_000,
+            "system": {"file": "system.wav", "samples": 0, "dropped_packets": 0},
+            "microphone": {"file": "microphone.wav", "samples": 0, "dropped_packets": 0},
+            "error": null
+        }))
+        .unwrap();
+        write_manifest(&directory, &manifest).unwrap();
+        fs::write(
+            directory.join("transcript.ndjson"),
+            "{\"source\":\"microphone\",\"start_ms\":0,\"end_ms\":4000,\"text\":\"We ship on \
+             Friday.\"}\n",
+        )
+        .unwrap();
+
+        let claim = InProgress::claim(&id).unwrap();
+        let saved = summarize_with(
+            &directory,
+            &id,
+            claim,
+            Some(crate::app_settings::MeetingRecipe::default()),
+            false,
+            |_, _, _| {
+                Ok(GeneratedNotes {
+                    title: "Design sync".into(),
+                    summary: "The launch date was set.".into(),
+                    written_by: None,
+                })
+            },
+            |_, _, _| {
+                Err(crate::meeting::generator::GenerationError::Failed(
+                    "the writer refused".into(),
+                ))
+            },
+        )
+        .unwrap();
+
+        let notes = saved.notes.as_ref().unwrap();
+        assert_eq!(notes.recipe, None);
+        assert_eq!(notes.structured, None);
+        assert_eq!(notes.summary, "The launch date was set.");
+        assert_eq!(saved.notes_error, None);
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -69,6 +69,7 @@ mod markdown;
 pub(crate) mod mcp;
 mod notes;
 mod notes_file;
+mod recipes;
 pub mod query;
 pub mod radar;
 mod recording;

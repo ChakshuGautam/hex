@@ -788,6 +788,8 @@ mod tests {
                 audio_retention: Some(crate::app_settings::MeetingRetention::Day),
                 opencode_model: Some("anthropic/claude-haiku".into()),
                 recording_indicator_display: Some(r"\\.\DISPLAY2".into()),
+                recipe: Some(1),
+                memory: true,
                 ..Default::default()
             },
             ..Default::default()

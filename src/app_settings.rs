@@ -77,6 +77,11 @@ static MEETINGS_ENABLED: AtomicBool = AtomicBool::new(false);
 static PAUSE_BROWSER_MEDIA: AtomicBool = AtomicBool::new(false);
 static HEX_MICROPHONE_ENABLED: AtomicBool = AtomicBool::new(false);
 static MEETING_SUMMARIES: AtomicU8 = AtomicU8::new(MeetingSummaries::platform_default() as u8);
+/// The recipe finished meeting notes follow, as settings last applied:
+/// resolved against the saved `meetings.recipes`, or `None`.
+static MEETING_RECIPE: OnceLock<RwLock<Option<MeetingRecipe>>> = OnceLock::new();
+/// Whether a recipe's notes carry recent meetings as context.
+static MEETING_MEMORY: AtomicBool = AtomicBool::new(false);
 static MEETING_INDICATOR_ENABLED: AtomicBool =
     AtomicBool::new(meetings::DEFAULT_SHOW_RECORDING_INDICATOR);
 static MEETING_INDICATOR_CORNER: AtomicU8 = AtomicU8::new(MeetingIndicatorCorner::TopRight as u8);
@@ -871,6 +876,16 @@ impl AppSettings {
             self.experimental.hex_microphone_strength,
         );
         MEETING_SUMMARIES.store(self.meetings.summaries as u8, Ordering::Release);
+        *MEETING_RECIPE
+            .get_or_init(|| RwLock::new(None))
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = self
+            .meetings
+            .recipe
+            .and_then(|id| {
+                self.meetings.recipes.iter().find(|recipe| recipe.id == id).cloned()
+            });
+        MEETING_MEMORY.store(self.meetings.memory, Ordering::Release);
         crate::meeting::generator::set_summary_model(self.meetings.opencode_model.as_deref());
         MEETING_INDICATOR_ENABLED.store(self.meetings.show_recording_indicator, Ordering::Release);
         MEETING_INDICATOR_CORNER.store(

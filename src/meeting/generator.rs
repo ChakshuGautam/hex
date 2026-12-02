@@ -189,6 +189,39 @@ pub(crate) fn generate_notes(
     }
 }
 
+/// A recipe's structured note, as the Markdown the writer chose. The same
+/// writer the summaries use, one free-text answer instead of a title and
+/// summary pair.
+pub(crate) fn generate_structured(
+    instructions: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, GenerationError> {
+    match writer().map_err(GenerationError::Failed)? {
+        #[cfg(target_os = "macos")]
+        Writer::AppleIntelligence => {
+            crate::apple_intelligence::generate_text(instructions, prompt, 0.2, timeout)
+        }
+        Writer::OpenCode => {
+            let (answer, _) = opencode_reporting::<GeneratedStructured>(
+                instructions,
+                prompt,
+                r#"{"notes": "..."}"#,
+                timeout,
+            )?;
+            Ok(answer.notes)
+        }
+    }
+}
+
+/// A recipe's note as OpenCode answered it: one Markdown string, with `text`
+/// accepted where a model chose the other name for it.
+#[derive(Deserialize)]
+struct GeneratedStructured {
+    #[serde(default, alias = "text")]
+    notes: String,
+}
+
 /// Only a meeting title.
 pub(crate) fn generate_title(
     instructions: &str,

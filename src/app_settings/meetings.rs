@@ -103,6 +103,84 @@ pub struct MeetingSettings {
     /// OpenCode's own default model writes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_model: Option<String>,
+    /// The note recipes a finished meeting can follow. Two ship as the
+    /// default; a recipe's `id` is stable while it stays saved.
+    #[serde(default = "default_recipes")]
+    pub recipes: Vec<MeetingRecipe>,
+    /// The recipe finished meeting notes follow; `None` writes the plain
+    /// two-sentence summary. Left out of the file while unchosen, so an
+    /// older build reads this file as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<u32>,
+    /// Include recent meetings' titles and summaries as context when a
+    /// recipe writes a meeting's notes.
+    #[serde(default)]
+    pub memory: bool,
+}
+
+/// A saved note format a finished meeting's notes follow: which sections
+/// the note has, plus free-form instructions the notes writer must obey.
+/// When `meetings.recipe` names its `id`, the meeting's notes gain those
+/// sections after the summary; with no recipe, the plain two-sentence
+/// summary stands.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct MeetingRecipe {
+    /// Stable while the recipe stays saved, so `meetings.recipe` keeps
+    /// pointing at it.
+    pub id: u32,
+    /// What Settings and the exported Markdown call the recipe.
+    pub name: String,
+    /// One line on when the recipe fits.
+    pub description: String,
+    /// Free-form instructions the notes writer must obey.
+    pub instructions: String,
+    /// Extra sections, in the note's order, after action items and
+    /// decisions.
+    pub sections: Vec<String>,
+    /// Whether the note has an Action items section.
+    pub action_items: bool,
+    /// Whether the note has a Decisions section.
+    pub decisions: bool,
+    /// Whether the note ends with a follow-up email draft.
+    pub follow_up_email: bool,
+}
+
+impl Default for MeetingRecipe {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "General".into(),
+            description: "A structured note with actions, decisions, and a follow-up \
+                          email"
+                .into(),
+            instructions: String::new(),
+            sections: Vec::new(),
+            action_items: true,
+            decisions: true,
+            follow_up_email: true,
+        }
+    }
+}
+
+/// The recipes a fresh install starts with: one for most meetings, one for
+/// standups. A saved file keeps whatever it saved, unchanged.
+fn default_recipes() -> Vec<MeetingRecipe> {
+    vec![
+        MeetingRecipe::default(),
+        MeetingRecipe {
+            id: 2,
+            name: "Standup".into(),
+            description: "Actions and notes for a daily standup".into(),
+            instructions: "Write for the person who recorded: they missed nothing \
+                           by not taking notes."
+                .into(),
+            sections: Vec::new(),
+            action_items: true,
+            decisions: false,
+            follow_up_email: false,
+        },
+    ]
 }
 
 /// How finished meetings are written to the meetings folder.
@@ -416,6 +494,9 @@ impl Default for MeetingSettings {
             stop_when_call_ends: false,
             export: MeetingExportSettings::default(),
             opencode_model: None,
+            recipes: default_recipes(),
+            recipe: None,
+            memory: false,
         }
     }
 }
@@ -481,6 +562,22 @@ pub fn meetings_off_reason() -> &'static str {
 /// Who writes meeting notes, as last applied.
 pub fn meeting_summaries() -> MeetingSummaries {
     MeetingSummaries::decode(MEETING_SUMMARIES.load(Ordering::Acquire))
+}
+
+/// The recipe finished meeting notes follow, as last applied: the saved
+/// recipe `meetings.recipe` names, or `None` when nothing names one or the
+/// id no longer resolves, which leaves the plain summary.
+pub fn meeting_recipe() -> Option<MeetingRecipe> {
+    MEETING_RECIPE
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Whether a recipe's notes carry recent meetings as context, as last
+/// applied.
+pub fn meeting_memory() -> bool {
+    MEETING_MEMORY.load(Ordering::Acquire)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
